@@ -225,6 +225,12 @@ func CellText(s *schedule.Schedule, week, weekday, slot int) string {
 // 写入 w。页面固定为 A4 纸张大小；行高、列宽、字号由 calcLayout 一次计算，
 // 列宽与行高以百分比、字号以 mm 输出。
 func RenderHTML(w io.Writer, s *schedule.Schedule, opts RenderOptions) error {
+	return RenderWithToolbar(w, s, opts, "", "")
+}
+
+// RenderWithToolbar 在同一文档内插入调用方提供的可信样式和工具栏。
+// 课表数据仍由渲染器转义。
+func RenderWithToolbar(w io.Writer, s *schedule.Schedule, opts RenderOptions, css template.CSS, toolbar template.HTML) error {
 	if err := s.Validate(); err != nil {
 		return fmt.Errorf("渲染被拒绝：课表数据不合法: %w", err)
 	}
@@ -272,9 +278,11 @@ func RenderHTML(w io.Writer, s *schedule.Schedule, opts RenderOptions) error {
 	b.WriteString("  span.ci-no { font-weight: bold; }\n")
 	b.WriteString("  span.ci-name { font-weight: bold; }\n")
 	b.WriteString("  .ci-line { color: #333; }\n")
+	b.WriteString(string(css))
 	b.WriteString("</style>\n")
 	b.WriteString("</head>\n<body>\n")
 
+	b.WriteString(string(toolbar))
 	// ---------- A4 页面容器 ----------
 	b.WriteString("<div class=\"page\">\n")
 	fmt.Fprintf(&b, "<h1>%s</h1>\n", esc(s.Title))

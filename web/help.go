@@ -260,6 +260,7 @@ func (s *Server) buildHelp() helpDoc {
 // 时输出 Markdown。
 func (s *Server) handleHelp(w http.ResponseWriter, r *http.Request) {
 	doc := s.buildHelp()
+	doc.Conventions.BasePath = mountPath(r)
 	if wantsMarkdown(r) {
 		noCache(w)
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")

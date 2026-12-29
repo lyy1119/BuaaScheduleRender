@@ -97,6 +97,14 @@ go run ./cmd/server -addr :8080 -user 你的账号 -pass 你的密码
 > 提示：密码含 `! ^ % #` 等特殊字符时，**优先用环境变量** `XSKB_PASS` 传递，
 > 避免交互 shell 的历史展开/转义问题。
 
+## AuthDock 子路径部署
+
+例如将 `/app/buaa/` 映射到 `http://内网地址:8080/`。由网关去掉路径前缀，并设置 `X-Forwarded-Prefix: /app/buaa`。中间若还有反代，需保留该请求头。对外入口应覆盖客户端传入的同名头。
+
+- 浏览器访问 `/app/buaa/`，课表和工具栏在同一页面渲染，无需允许 iframe。
+- 访问 `/app/buaa/help`，检查 `conventions.base_path` 是否为 `/app/buaa/`。外部调用示例为 `/app/buaa/api/v1/courses?date=2026-10-21&sem=20261`。
+- 前缀仅用于重定向、会话 Cookie 路径和帮助信息。直连时不需要配置，默认使用 `/`。
+
 ## HTTP API
 
 完整契约见 `/help`（机读 JSON）或 `/help?format=md`（Markdown）。摘要：
