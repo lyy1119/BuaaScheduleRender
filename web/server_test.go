@@ -2,38 +2,65 @@ package web
 
 import (
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
-// TestWriteSchedulePageLogoutButton 验证"退出登录"按钮只在手动登录模式出现。
-func TestWriteSchedulePageLogoutButton(t *testing.T) {
-	// 手动模式：含退出登录
-	rec := httptest.NewRecorder()
-	writeSchedulePage(rec, "20261", true, false)
-	if !strings.Contains(rec.Body.String(), "退出登录") || !strings.Contains(rec.Body.String(), "/logout") {
-		t.Error("手动模式应显示退出登录按钮(/logout)")
-	}
-	// 自动登录模式：不含退出登录按钮
-	rec2 := httptest.NewRecorder()
-	writeSchedulePage(rec2, "20261", false, false)
-	if strings.Contains(rec2.Body.String(), "退出登录") {
-		t.Error("自动登录模式不应显示退出登录按钮")
-	}
-	// 两个页面都内嵌纯课表页 iframe 与打印链接
-	for _, body := range []string{rec.Body.String(), rec2.Body.String()} {
-		if !strings.Contains(body, "/schedule/print?sem=20261") {
-			t.Error("课表页应包含纯课表 iframe/打印链接")
+func TestScheduleToolbar(t *testing.T) {
+	for _, manual := range []bool{true, false} {
+		body := string(scheduleToolbar("20261", manual))
+		if strings.Contains(body, "退出登录") != manual {
+			t.Error("退出入口应只在手动模式显示")
 		}
-		if !strings.Contains(body, "强制刷新") || !strings.Contains(body, "refresh=1") {
-			t.Error("课表页应提供强制刷新入口(refresh=1)")
+		for _, link := range []string{`action="./schedule"`, `href="./schedule?sem=20261&refresh=1"`, `href="./schedule/print?sem=20261"`} {
+			if !strings.Contains(body, link) {
+				t.Error(link)
+			}
 		}
 	}
-	// 带 refresh=1 的工具栏页：iframe/打印链接也应携带 refresh
-	rec3 := httptest.NewRecorder()
-	writeSchedulePage(rec3, "20261", false, true)
-	if !strings.Contains(rec3.Body.String(), "/schedule/print?sem=20261&refresh=1") {
-		t.Error("refresh 模式应透传到纯课表链接")
+}
+
+func TestMountedSchedule(t *testing.T) {
+	data, err := os.ReadFile("../testdata/loadXskbData.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(Config{Username: "test"})
+	uc := srv.autoClient()
+	uc.cacheSem, uc.cacheAt, uc.cacheJSON = "20261", time.Now(), data
+	for _, path := range []string{"/schedule", "/schedule/print"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", path+"?sem=20261", nil)
+		req.Header.Set("X-Forwarded-Prefix", "/app/buaa")
+		srv.Handler().ServeHTTP(rec, req)
+		body := rec.Body.String()
+		if !strings.Contains(body, `<table id="main"`) || strings.Contains(body, "<iframe") || strings.Contains(body, `class="toolbar"`) != (path == "/schedule") {
+			t.Error(path)
+		}
+	}
+}
+
+func TestMount(t *testing.T) {
+	srv := New(Config{})
+	for prefix, base := range map[string]string{"": "/", "/app/buaa": "/app/buaa/", "/app/buaa/": "/app/buaa/", "//other": "/", "/app/../x": "/", "/app/%2F": "/", "/one,/two": "/"} {
+		for _, path := range []string{"/", "/schedule", "/schedule/print", "/logout"} {
+			req := httptest.NewRequest("GET", path, nil)
+			req.Header.Set("X-Forwarded-Prefix", prefix)
+			req.Header.Set("Cookie", sessionCookie+"=expired")
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if got := rec.Header().Get("Location"); got != base+"login" {
+				t.Errorf("%s %s: %s", prefix, path, got)
+			}
+			if path == "/logout" {
+				cookies := rec.Result().Cookies()
+				if len(cookies) != 1 || cookies[0].Path != base {
+					t.Error(prefix, cookies)
+				}
+			}
+		}
 	}
 }
 
@@ -45,7 +72,7 @@ func TestWriteLoginPageError(t *testing.T) {
 	if !strings.Contains(body, "登录失败") || !strings.Contains(body, "验证码") {
 		t.Error("登录页应显示失败原因")
 	}
-	if !strings.Contains(body, "form method=\"post\" action=\"/login\"") {
+	if !strings.Contains(body, "form method=\"post\" action=\"./login\"") {
 		t.Error("登录失败应停留登录表单页")
 	}
 }

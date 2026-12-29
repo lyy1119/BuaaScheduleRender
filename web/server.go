@@ -2,7 +2,7 @@
 //
 //	GET  /login    登录页（提供账号/密码手动登录）
 //	GET  /schedule 课表页：上方工具栏（左侧学期输入+查询按钮，右侧打印按钮
-//	                跳转到纯课表页），下方以 iframe 内嵌课表
+//	                跳转到纯课表页），下方直接显示课表
 //	GET  /schedule/print 纯课表页（A4 完整 HTML，用于直接打印）
 //	GET  /logout   退出
 //
@@ -23,8 +23,10 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"html/template"
 	"log"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -237,6 +239,17 @@ func (s *Server) autoClient() *userClient {
 	return c
 }
 
+// 只用于生成公开地址和 Cookie 路径，不参与路由匹配或鉴权。
+var mountPattern = regexp.MustCompile(`^(/[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*)+/?$`)
+
+func mountPath(r *http.Request) string {
+	values := r.Header.Values("X-Forwarded-Prefix")
+	if len(values) != 1 || !mountPattern.MatchString(values[0]) {
+		return "/"
+	}
+	return strings.TrimSuffix(values[0], "/") + "/"
+}
+
 // requireUser 确定当前请求的用户客户端：
 // 自动登录模式返回全局客户端；否则按 sid Cookie 查会话（不存在则跳 /login）。
 func (s *Server) requireUser(w http.ResponseWriter, r *http.Request) (*userClient, bool) {
@@ -245,13 +258,13 @@ func (s *Server) requireUser(w http.ResponseWriter, r *http.Request) (*userClien
 	}
 	ck, err := r.Cookie(sessionCookie)
 	if err != nil || ck.Value == "" {
-		http.Redirect(w, r, "/login", http.StatusFound)
+		http.Redirect(w, r, mountPath(r)+"login", http.StatusFound)
 		return nil, false
 	}
 	s.cleanupIdle(time.Now())
 	c, ok := s.getClient(ck.Value)
 	if !ok {
-		http.Redirect(w, r, "/login", http.StatusFound)
+		http.Redirect(w, r, mountPath(r)+"login", http.StatusFound)
 		return nil, false
 	}
 	return c, true
@@ -303,15 +316,15 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.loggedIn(r) {
-		http.Redirect(w, r, "/schedule", http.StatusFound)
+		http.Redirect(w, r, mountPath(r)+"schedule", http.StatusFound)
 		return
 	}
-	http.Redirect(w, r, "/login", http.StatusFound)
+	http.Redirect(w, r, mountPath(r)+"login", http.StatusFound)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Username != "" || s.loggedIn(r) {
-		http.Redirect(w, r, "/schedule", http.StatusFound)
+		http.Redirect(w, r, mountPath(r)+"schedule", http.StatusFound)
 		return
 	}
 	noCache(w)
@@ -457,40 +470,29 @@ func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request, cli *fetch.
 	s.addClient(id, uc)
 	s.logf("登录成功：账号 %s（session %s…）", user, id[:8])
 	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookie, Value: id, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Name: sessionCookie, Value: id, Path: mountPath(r), HttpOnly: true, SameSite: http.SameSiteLaxMode,
 	})
-	http.Redirect(w, r, "/schedule?sem="+sem, http.StatusFound)
+	http.Redirect(w, r, mountPath(r)+"schedule?sem="+sem, http.StatusFound)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if ck, err := r.Cookie(sessionCookie); err == nil {
 		s.logf("登出：session %s…", ck.Value[:minInt(8, len(ck.Value))])
 		s.removeClient(ck.Value)
-		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
+		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: mountPath(r), MaxAge: -1})
 	}
-	http.Redirect(w, r, "/login", http.StatusFound)
+	http.Redirect(w, r, mountPath(r)+"login", http.StatusFound)
 }
 
-// handleSchedule 课表页：上方工具栏（学期输入+查询 | 打印按钮），
-// 下方 iframe 内嵌纯课表页。学期缺省按当前时间推断。
 func (s *Server) handleSchedule(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireUser(w, r); !ok {
-		return
-	}
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	noCache(w)
-	sem := semesterOrAuto(r.URL.Query().Get("sem"))
-	refresh := r.URL.Query().Get("refresh") == "1"
-	manual := s.cfg.Username == "" // 手动登录模式才显示"退出登录"
-	writeSchedulePage(w, sem, manual, refresh)
+	s.serveSchedule(w, r, true)
 }
 
-// handleSchedulePrint 纯课表页（用于打印；同样防缓存）。
 func (s *Server) handleSchedulePrint(w http.ResponseWriter, r *http.Request) {
+	s.serveSchedule(w, r, false)
+}
+
+func (s *Server) serveSchedule(w http.ResponseWriter, r *http.Request, withToolbar bool) {
 	uc, ok := s.requireUser(w, r)
 	if !ok {
 		return
@@ -503,6 +505,14 @@ func (s *Server) handleSchedulePrint(w http.ResponseWriter, r *http.Request) {
 	sem := semesterOrAuto(r.URL.Query().Get("sem"))
 	force := r.URL.Query().Get("refresh") == "1" // 强制绕过缓存重新抓取
 
+	var css template.CSS
+	var toolbar template.HTML
+	retry := "../schedule"
+	if withToolbar {
+		css = toolbarCSS
+		toolbar = scheduleToolbar(sem, s.cfg.Username == "")
+		retry = "./schedule"
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
 	defer cancel()
 
@@ -510,21 +520,21 @@ func (s *Server) handleSchedulePrint(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.logf("fetch error (sem=%s): %v", sem, err)
 		noCache(w)
-		writeErrorPage(w, "获取课表失败："+html.EscapeString(err.Error()))
+		writeErrorPage(w, retry, toolbar, "获取课表失败："+html.EscapeString(err.Error()))
 		return
 	}
 	sched, err := schedule.ParseXskb(data, schedule.ParseOptions{FirstMonday: s.cfg.FirstMonday})
 	if err != nil {
 		s.logf("parse error (sem=%s): %v", sem, err)
 		noCache(w)
-		writeErrorPage(w, "课表解析失败："+html.EscapeString(err.Error()))
+		writeErrorPage(w, retry, toolbar, "课表解析失败："+html.EscapeString(err.Error()))
 		return
 	}
 	noCache(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	s.debugf("渲染课表：sem=%s，%d 周，%d 门课", sem, sched.NumWeeks, len(sched.CourseInfos()))
 	opts := render.RenderOptions{Portrait: s.cfg.Portrait}
-	if err := render.RenderHTML(w, sched, opts); err != nil {
+	if err := render.RenderWithToolbar(w, sched, opts, css, toolbar); err != nil {
 		s.logf("render error: %v", err)
 	}
 }
@@ -598,7 +608,7 @@ func writeLoginPage(w http.ResponseWriter, errMsg string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprint(w, pageBase("登录 - 课表"))
 	fmt.Fprint(w, `<div class="card"><h1>北航课表 · 登录</h1>
-  <form method="post" action="/login">
+  <form method="post" action="./login">
     <label>账号</label><input type="text" name="username" autocomplete="username" required>
     <label>密码</label><input type="password" name="password" autocomplete="current-password" required>
     <button type="submit">登 录</button>
@@ -619,13 +629,13 @@ func writeCaptchaLoginPage(w http.ResponseWriter, token, user string, img []byte
 	fmt.Fprint(w, pageBase("登录 - 验证码"))
 	fmt.Fprint(w, `<div class="card"><h1>北航课表 · 登录验证码</h1>
   <p class="account">账号：<b>`+escUser+`</b></p>
-  <form method="post" action="/login">
+  <form method="post" action="./login">
     <input type="hidden" name="token" value="`+escToken+`">
     <label>验证码</label>
     <input type="text" name="captcha" autocomplete="off" autofocus required>
     <img class="captcha" src="data:`+html.EscapeString(mime)+`;base64,`+b64+`" alt="验证码"
-         onclick="location.href='/login?retry=`+escToken+`'">
-    <p class="captcha-tip">看不清？点击图片或 <a href="/login?retry=`+escToken+`">换一张</a></p>
+         onclick="location.href='./login?retry=`+escToken+`'">
+    <p class="captcha-tip">看不清？点击图片或 <a href="./login?retry=`+escToken+`">换一张</a></p>
     <button type="submit">继续登录</button>
   </form>`)
 	if errMsg != "" {
@@ -634,23 +644,9 @@ func writeCaptchaLoginPage(w http.ResponseWriter, token, user string, img []byte
 	fmt.Fprint(w, `</div></body></html>`)
 }
 
-// writeSchedulePage 输出带工具栏的课表页：左侧学期输入+查询按钮，
-// 右侧打印按钮（跳转到纯课表页），下方 iframe 内嵌纯课表。
-func writeSchedulePage(w http.ResponseWriter, sem string, manual, refresh bool) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	escSem := html.EscapeString(sem)
-	printURL := "/schedule/print?sem=" + escSem
-	if refresh {
-		printURL += "&refresh=1"
-	}
-	logout := ""
-	if manual {
-		logout = `  <a class="btn-logout" href="/logout">退出登录</a>`
-	}
-	fmt.Fprint(w, `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
-<title>课表 `+escSem+`</title>
-<style>
-  body { font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif; margin:0; background:#eef1f5; }
+const toolbarCSS template.CSS = `
+  @media print { .toolbar { display:none !important; } }
+  .toolbar { position:sticky; top:0; left:0; font-size:14px; }
   .toolbar { display:flex; align-items:center; gap:16px; flex-wrap:wrap; background:#fff;
              border-bottom:1px solid #d0d7de; padding:8px 14px; }
   .brand { font-size:16px; font-weight:bold; }
@@ -668,29 +664,35 @@ func writeSchedulePage(w http.ResponseWriter, sem string, manual, refresh bool) 
   .btn-refresh { text-decoration:none; padding:7px 12px; border:1px solid #888; border-radius:4px;
                  color:#555; font-size:13px; }
   .btn-refresh:hover { background:#f2f2f2; }
-  iframe { display:block; width:100%; height:calc(100vh - 54px); border:0; }
-</style></head><body>
-<div class="toolbar">
+`
+
+func scheduleToolbar(sem string, manual bool) template.HTML {
+	escSem := html.EscapeString(sem)
+	logout := ""
+	if manual {
+		logout = `  <a class="btn-logout" href="./logout">退出登录</a>`
+	}
+	return template.HTML(`<div class="toolbar">
   <span class="brand">北航课表</span>
-  <form method="get" action="/schedule">
+  <form method="get" action="./schedule">
     <label for="sem">学期</label>
-    <input type="text" id="sem" name="sem" value="`+escSem+`" maxlength="5" pattern="[0-9]{5}" title="5 位学期号，如 20261">
+    <input type="text" id="sem" name="sem" value="` + escSem + `" maxlength="5" pattern="[0-9]{5}" title="5 位学期号，如 20261">
     <button type="submit">查询</button>
-    <a class="btn-refresh" href="/schedule?sem=`+escSem+`&refresh=1" title="绕过缓存，重新向教务抓取">强制刷新</a>
+    <a class="btn-refresh" href="./schedule?sem=` + escSem + `&refresh=1" title="绕过缓存，重新向教务抓取">强制刷新</a>
   </form>
   <span class="spacer"></span>
-  <a class="btn-print" target="_blank" href="`+printURL+`">打印</a>`+logout+`
-</div>
-<iframe src="`+printURL+`" title="课表"></iframe>
-</body></html>`)
+  <a class="btn-print" target="_blank" href="./schedule/print?sem=` + escSem + `">打印</a>` + logout + `
+</div>`)
 }
 
-// writeErrorPage 纯课表页出错时的简单提示页（无 JS，可显示在 iframe 内）。
-func writeErrorPage(w http.ResponseWriter, msg string) {
+func writeErrorPage(w http.ResponseWriter, retry string, toolbar template.HTML, msg string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprint(w, pageBase("错误 - 课表"))
+	if toolbar != "" {
+		fmt.Fprint(w, "<style>body{display:block} .card{margin:10vh auto} .toolbar button{width:auto;margin:0}", toolbarCSS, "</style>", toolbar)
+	}
 	fmt.Fprint(w, `<div class="card"><h1>课表加载失败</h1><div class="err">`+msg+`</div>
-<div class="hint"><a href="/schedule">返回重试</a></div></div></body></html>`)
+<div class="hint"><a href="`+retry+`">返回重试</a></div></div></body></html>`)
 }
 
 func minInt(a, b int) int {
